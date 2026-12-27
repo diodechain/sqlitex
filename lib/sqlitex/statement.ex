@@ -194,7 +194,7 @@ defmodule Sqlitex.Statement do
   end
 
   defp raw_fetch_all(%__MODULE__{returning: nil, statement: statement}, opts) do
-    :esqlite3.fetchall(statement, Config.db_chunk_size(opts), Config.db_timeout(opts))
+    fetchall(statement, opts)
   end
 
   defp raw_fetch_all(statement, opts) do
@@ -399,8 +399,7 @@ defmodule Sqlitex.Statement do
 
     with {:ok, _} = db_exec(db, "CREATE TEMP TABLE #{temp_table} (#{temp_fields})"),
          {:ok, _} = db_exec(db, trigger),
-         result =
-           :esqlite3.fetchall(statement, Config.db_chunk_size(opts), Config.db_timeout(opts)),
+         result = fetchall(statement, opts),
          {:ok, rows} = db_exec(db, "SELECT #{column_names} FROM #{temp_table}"),
          {:ok, _} = db_exec(db, "DROP TRIGGER IF EXISTS #{trigger_name}"),
          {:ok, _} = db_exec(db, "DROP TABLE IF EXISTS #{temp_table}") do
@@ -410,6 +409,14 @@ defmodule Sqlitex.Statement do
     e ->
       rollback(db, sp)
       raise e
+  end
+
+  defp fetchall(statement, opts) do
+    :esqlite3.fetchall(statement, Config.db_chunk_size(opts), Config.db_timeout(opts))
+  catch
+    :throw, :too_many_tries ->
+      _ = :esqlite3.reset(statement)
+      {:error, {:busy, "Sqlite database is busy"}}
   end
 
   defp rollback(db, sp) do

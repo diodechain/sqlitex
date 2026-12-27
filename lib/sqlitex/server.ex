@@ -264,6 +264,9 @@ defmodule Sqlitex.Server do
       {:rescued, error, trace} ->
         Kernel.reraise(error, trace)
 
+      {:thrown, value} ->
+        throw(value)
+
       other ->
         other
     end
@@ -287,8 +290,10 @@ defmodule Sqlitex.Server do
         {:with_transaction, fun} ->
           {db, _stmt_cache, _config} = state
 
-          with {:rescued, error, trace} <- do_with_transaction(db, fun) do
-            Kernel.reraise(error, trace)
+          case do_with_transaction(db, fun) do
+            {:rescued, error, trace} -> Kernel.reraise(error, trace)
+            {:thrown, value} -> throw(value)
+            other -> other
           end
 
         _other ->

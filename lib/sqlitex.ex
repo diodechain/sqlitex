@@ -183,13 +183,18 @@ defmodule Sqlitex do
   @spec with_transaction(Sqlitex.connection(), (Sqlitex.connection() -> any()), Keyword.t()) ::
           any
   def with_transaction(db, fun, opts \\ []) do
-    with :ok <- exec(db, "begin", opts),
-         {:ok, result} <- apply_rescuing(fun, [db]),
-         :ok <- exec(db, "commit", opts) do
-      {:ok, result}
-    else
+    case exec(db, "begin", opts) do
+      :ok ->
+        with {:ok, result} <- apply_rescuing(fun, [db]),
+             :ok <- exec(db, "commit", opts) do
+          {:ok, result}
+        else
+          err ->
+            _ = exec(db, "rollback", opts)
+            err
+        end
+
       err ->
-        :ok = exec(db, "rollback", opts)
         err
     end
   end
@@ -201,6 +206,8 @@ defmodule Sqlitex do
       {:ok, apply(fun, args)}
     rescue
       error -> {:rescued, error, __STACKTRACE__}
+    catch
+      :throw, value -> {:thrown, value}
     end
   end
 end

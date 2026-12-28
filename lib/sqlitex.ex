@@ -169,7 +169,13 @@ defmodule Sqlitex do
 
   @doc """
     Runs `fun` inside a transaction. If `fun` returns without raising an exception,
-    the transaction will be commited via `commit`. Otherwise, `rollback` will be called.
+    throwing, or exiting, the transaction will be committed via `commit`. Otherwise,
+    `rollback` will be called. If rollback fails while SQLite is still in a transaction
+    (`:esqlite3.get_autocommit/2 == false`), this function raises so the connection is
+    not left poisoned.
+
+    Internal `:esqlite3` NIF timeout throws (`{:error, :timeout, ref}`) are re-thrown
+    directly rather than wrapped in `{:thrown, value}`.
 
     ## Examples
       iex> {:ok, db} = Sqlitex.open(":memory:")
@@ -189,8 +195,12 @@ defmodule Sqlitex do
              :ok <- exec(db, "commit", opts) do
           {:ok, result}
         else
+          {:exited, reason} ->
+            rollback_if_in_transaction(db, opts)
+            exit(reason)
+
           err ->
-            _ = exec(db, "rollback", opts)
+            rollback_if_in_transaction(db, opts)
             err
         end
 
@@ -201,13 +211,29 @@ defmodule Sqlitex do
 
   ## Private Helpers
 
+  defp rollback_if_in_transaction(db, opts) do
+    case exec(db, "rollback", opts) do
+      :ok ->
+        :ok
+
+      {:error, _} = err ->
+        if :esqlite3.get_autocommit(db, Config.db_timeout(opts)) do
+          :ok
+        else
+          raise "Failed to rollback SQLite transaction: #{inspect(err)}"
+        end
+    end
+  end
+
   defp apply_rescuing(fun, args) do
     try do
       {:ok, apply(fun, args)}
     rescue
       error -> {:rescued, error, __STACKTRACE__}
     catch
+      :throw, {:error, :timeout, _ref} = timeout -> throw(timeout)
       :throw, value -> {:thrown, value}
+      :exit, reason -> {:exited, reason}
     end
   end
 end

@@ -373,8 +373,13 @@ defmodule Sqlitex.Statement do
           error
 
         result ->
-          with {:ok, _} <- db_exec(db, "RELEASE #{sp}") do
-            result
+          case db_exec(db, "RELEASE #{sp}") do
+            {:ok, _} ->
+              result
+
+            {:error, _} = error ->
+              rollback(db, sp)
+              error
           end
       end
     end
@@ -407,10 +412,17 @@ defmodule Sqlitex.Statement do
          {:ok, _} <- db_exec(db, "DROP TABLE IF EXISTS #{temp_table}") do
       rows
     end
-  catch
+  rescue
     e ->
       rollback(db, sp)
-      raise e
+      reraise e, __STACKTRACE__
+  catch
+    :throw, {:error, :timeout, _ref} = timeout ->
+      throw(timeout)
+
+    :throw, value ->
+      rollback(db, sp)
+      throw(value)
   end
 
   defp fetchall(statement, opts) do

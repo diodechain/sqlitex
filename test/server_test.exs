@@ -77,16 +77,6 @@ defmodule Sqlitex.ServerTest do
   end
 
   test "with_transaction rolls back on exit and re-exits" do
-    {:ok, server} = Sqlitex.Server.start_link(~c":memory:")
-    on_exit(fn -> if Process.alive?(server), do: Sqlitex.Server.stop(server) end)
-    :ok = Sqlitex.Server.exec(server, "create table foo(id integer)")
-
-    # Trap exit from the server if it crashes; expect the caller to get the exit
-    # without poisoning the transaction or leaving :in_transaction set.
-    Process.flag(:trap_exit, true)
-
-    on_exit(fn -> Process.flag(:trap_exit, false) end)
-
     {:ok, db} = Sqlitex.open(~c":memory:")
     on_exit(fn -> Sqlitex.close(db) end)
     :ok = Sqlitex.exec(db, "create table foo(id integer)")
@@ -102,6 +92,33 @@ defmodule Sqlitex.ServerTest do
     assert exited == :boom
     assert Sqlitex.query(db, "select * from foo") == {:ok, []}
     assert :esqlite3.get_autocommit(db) == true
+
+    # Also verify Sqlitex.Server.with_transaction rolls back the DB on exit before stopping.
+    path = Path.join(System.tmp_dir!(), "sqlitex_exit_#{System.unique_integer([:positive])}.sq3")
+    {:ok, server} = GenServer.start(Sqlitex.Server, {path, 20, []})
+    {:ok, reader} = Sqlitex.open(path)
+
+    on_exit(fn ->
+      if Process.alive?(server), do: Sqlitex.Server.stop(server)
+      Sqlitex.close(reader)
+
+      for suffix <- ["", "-wal", "-shm", "-journal"] do
+        File.rm(path <> suffix)
+      end
+    end)
+
+    :ok = Sqlitex.Server.exec(server, "create table foo(id integer)")
+
+    server_exited =
+      catch_exit(
+        Sqlitex.Server.with_transaction(server, fn conn ->
+          :ok = Sqlitex.Server.exec(conn, "insert into foo (id) values (2)")
+          exit(:server_boom)
+        end)
+      )
+
+    assert {:server_boom, _} = server_exited
+    assert Sqlitex.query(reader, "select * from foo") == {:ok, []}
   end
 
   test "nested Server.with_transaction passes server pid and propagates throws" do
@@ -170,12 +187,15 @@ defmodule Sqlitex.ServerTest do
 
     :ok = Sqlitex.exec(writer, "CREATE TABLE foo(id integer)")
     :ok = Sqlitex.exec(writer, "INSERT INTO foo (id) VALUES (1)")
+    # Populate the server's prepared statement cache BEFORE acquiring the write lock
+    # so the busy failure and retry exercise :esqlite3.reset/1 on a cached statement.
+    assert {:ok, _} = Server.prepare(server, "INSERT INTO foo (id) VALUES (3)")
     :ok = Sqlitex.exec(writer, "BEGIN IMMEDIATE")
     :ok = Sqlitex.exec(writer, "INSERT INTO foo (id) VALUES (2)")
 
     :ok = Server.exec(server, "PRAGMA busy_timeout = 0")
 
-    # First attempt populates cached prepared statement and hits SQLITE_BUSY
+    # First attempt hits SQLITE_BUSY on the cached prepared statement
     result = Server.query(server, "INSERT INTO foo (id) VALUES (3)")
     assert {:error, {:busy, _}} = result
     assert Process.alive?(server)

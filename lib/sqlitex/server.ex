@@ -137,9 +137,15 @@ defmodule Sqlitex.Server do
     {:reply, result, {db, stmt_cache, config}}
   end
 
-  def handle_call({:with_transaction, fun}, _from, {db, _stmt_cache, _config} = state) do
+  def handle_call({:with_transaction, fun}, _from, {db, _stmt_cache, config} = state) do
     Process.put({:state, self()}, state)
-    {:reply, do_with_transaction(db, fun), Process.delete({:state, self()})}
+
+    try do
+      result = do_with_transaction(db, fun, config)
+      {:reply, result, Process.get({:state, self()})}
+    after
+      Process.delete({:state, self()})
+    end
   end
 
   def handle_info({:query, sql, opts}, state) do
@@ -245,10 +251,15 @@ defmodule Sqlitex.Server do
 
   @doc """
     Runs `fun` inside a transaction. If `fun` returns without raising an exception,
-    the transaction will be commited via `commit`. Otherwise, `rollback` will be called.
+    throwing, or exiting, the transaction will be committed via `commit`. Otherwise,
+    `rollback` will be called and the exception/throw/exit is propagated to the caller.
 
     Be careful if `fun` might take a long time to run. The function is executed in the
     context of the server and therefore blocks other requests until it's finished.
+
+    Note: Direct `GenServer.call(pid, {:with_transaction, fun})` callers must handle
+    `{:thrown, value}` replies (for example by calling `throw(value)`), since throws
+    inside `fun` are returned to the caller instead of crashing the server.
 
     ## Examples
       iex> {:ok, server} = Sqlitex.Server.start_link(":memory:")
@@ -263,6 +274,9 @@ defmodule Sqlitex.Server do
     case call(pid, {:with_transaction, fun}, opts) do
       {:rescued, error, trace} ->
         Kernel.reraise(error, trace)
+
+      {:thrown, value} ->
+        throw(value)
 
       other ->
         other
@@ -285,10 +299,12 @@ defmodule Sqlitex.Server do
 
       case command do
         {:with_transaction, fun} ->
-          {db, _stmt_cache, _config} = state
+          {db, _stmt_cache, config} = state
 
-          with {:rescued, error, trace} <- do_with_transaction(db, fun) do
-            Kernel.reraise(error, trace)
+          case do_with_transaction(db, fun, config) do
+            {:rescued, error, trace} -> Kernel.reraise(error, trace)
+            {:thrown, value} -> throw(value)
+            other -> other
           end
 
         _other ->
@@ -301,15 +317,19 @@ defmodule Sqlitex.Server do
     end
   end
 
-  defp do_with_transaction(db, fun) do
-    if Process.get({:in_transaction, self()}) do
-      {:ok, fun.(db)}
+  defp do_with_transaction(db, fun, config) do
+    pid = self()
+
+    if Process.get({:in_transaction, pid}) do
+      {:ok, fun.(pid)}
     else
-      Process.put({:in_transaction, self()}, true)
-      pid = self()
-      ret = Sqlitex.with_transaction(db, fn _db -> fun.(pid) end)
-      Process.delete({:in_transaction, self()})
-      ret
+      Process.put({:in_transaction, pid}, true)
+
+      try do
+        Sqlitex.with_transaction(db, fn _db -> fun.(pid) end, config)
+      after
+        Process.delete({:in_transaction, pid})
+      end
     end
   end
 

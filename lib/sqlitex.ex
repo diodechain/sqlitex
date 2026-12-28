@@ -169,7 +169,13 @@ defmodule Sqlitex do
 
   @doc """
     Runs `fun` inside a transaction. If `fun` returns without raising an exception,
-    the transaction will be commited via `commit`. Otherwise, `rollback` will be called.
+    throwing, or exiting, the transaction will be committed via `commit`. Otherwise,
+    `rollback` will be called. If rollback fails while SQLite is still in a transaction
+    (`:esqlite3.get_autocommit/2 == false`), this function raises so the connection is
+    not left poisoned.
+
+    Internal `:esqlite3` NIF timeout throws (`{:error, :timeout, ref}`) are re-thrown
+    directly rather than wrapped in `{:thrown, value}`.
 
     ## Examples
       iex> {:ok, db} = Sqlitex.open(":memory:")
@@ -183,24 +189,51 @@ defmodule Sqlitex do
   @spec with_transaction(Sqlitex.connection(), (Sqlitex.connection() -> any()), Keyword.t()) ::
           any
   def with_transaction(db, fun, opts \\ []) do
-    with :ok <- exec(db, "begin", opts),
-         {:ok, result} <- apply_rescuing(fun, [db]),
-         :ok <- exec(db, "commit", opts) do
-      {:ok, result}
-    else
+    case exec(db, "begin", opts) do
+      :ok ->
+        with {:ok, result} <- apply_rescuing(fun, [db]),
+             :ok <- exec(db, "commit", opts) do
+          {:ok, result}
+        else
+          {:exited, reason} ->
+            rollback_if_in_transaction(db, opts)
+            exit(reason)
+
+          err ->
+            rollback_if_in_transaction(db, opts)
+            err
+        end
+
       err ->
-        :ok = exec(db, "rollback", opts)
         err
     end
   end
 
   ## Private Helpers
 
+  defp rollback_if_in_transaction(db, opts) do
+    case exec(db, "rollback", opts) do
+      :ok ->
+        :ok
+
+      {:error, _} = err ->
+        if :esqlite3.get_autocommit(db, Config.db_timeout(opts)) do
+          :ok
+        else
+          raise "Failed to rollback SQLite transaction: #{inspect(err)}"
+        end
+    end
+  end
+
   defp apply_rescuing(fun, args) do
     try do
       {:ok, apply(fun, args)}
     rescue
       error -> {:rescued, error, __STACKTRACE__}
+    catch
+      :throw, {:error, :timeout, _ref} = timeout -> throw(timeout)
+      :throw, value -> {:thrown, value}
+      :exit, reason -> {:exited, reason}
     end
   end
 end

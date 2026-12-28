@@ -194,7 +194,7 @@ defmodule Sqlitex.Statement do
   end
 
   defp raw_fetch_all(%__MODULE__{returning: nil, statement: statement}, opts) do
-    :esqlite3.fetchall(statement, Config.db_chunk_size(opts), Config.db_timeout(opts))
+    fetchall(statement, opts)
   end
 
   defp raw_fetch_all(statement, opts) do
@@ -365,16 +365,23 @@ defmodule Sqlitex.Statement do
 
   defp returning_query(%__MODULE__{database: db} = stmt, opts) do
     sp = "sp_#{random_id()}"
-    {:ok, _} = db_exec(db, "SAVEPOINT #{sp}")
 
-    case returning_query_in_savepoint(sp, stmt, opts) do
-      {:error, _} = error ->
-        rollback(db, sp)
-        error
+    with {:ok, _} <- db_exec(db, "SAVEPOINT #{sp}") do
+      case returning_query_in_savepoint(sp, stmt, opts) do
+        {:error, _} = error ->
+          rollback(db, sp)
+          error
 
-      result ->
-        {:ok, _} = db_exec(db, "RELEASE #{sp}")
-        result
+        result ->
+          case db_exec(db, "RELEASE #{sp}") do
+            {:ok, _} ->
+              result
+
+            {:error, _} = error ->
+              rollback(db, sp)
+              error
+          end
+      end
     end
   end
 
@@ -397,19 +404,33 @@ defmodule Sqlitex.Statement do
 
     column_names = Enum.join(cols, ", ")
 
-    with {:ok, _} = db_exec(db, "CREATE TEMP TABLE #{temp_table} (#{temp_fields})"),
-         {:ok, _} = db_exec(db, trigger),
-         result =
-           :esqlite3.fetchall(statement, Config.db_chunk_size(opts), Config.db_timeout(opts)),
-         {:ok, rows} = db_exec(db, "SELECT #{column_names} FROM #{temp_table}"),
-         {:ok, _} = db_exec(db, "DROP TRIGGER IF EXISTS #{trigger_name}"),
-         {:ok, _} = db_exec(db, "DROP TABLE IF EXISTS #{temp_table}") do
-      if is_list(result), do: rows, else: result
+    with {:ok, _} <- db_exec(db, "CREATE TEMP TABLE #{temp_table} (#{temp_fields})"),
+         {:ok, _} <- db_exec(db, trigger),
+         result when is_list(result) <- fetchall(statement, opts),
+         {:ok, rows} <- db_exec(db, "SELECT #{column_names} FROM #{temp_table}"),
+         {:ok, _} <- db_exec(db, "DROP TRIGGER IF EXISTS #{trigger_name}"),
+         {:ok, _} <- db_exec(db, "DROP TABLE IF EXISTS #{temp_table}") do
+      rows
     end
-  catch
+  rescue
     e ->
       rollback(db, sp)
-      raise e
+      reraise e, __STACKTRACE__
+  catch
+    :throw, {:error, :timeout, _ref} = timeout ->
+      throw(timeout)
+
+    :throw, value ->
+      rollback(db, sp)
+      throw(value)
+  end
+
+  defp fetchall(statement, opts) do
+    :esqlite3.fetchall(statement, Config.db_chunk_size(opts), Config.db_timeout(opts))
+  catch
+    :throw, :too_many_tries ->
+      _ = :esqlite3.reset(statement)
+      {:error, {:busy, "Sqlite database is busy"}}
   end
 
   defp rollback(db, sp) do
@@ -417,7 +438,7 @@ defmodule Sqlitex.Statement do
     {:ok, _} = db_exec(db, "RELEASE #{sp}")
   end
 
-  @spec db_exec(Sqlitex.connection(), iodata()) :: {:ok, [tuple()]}
+  @spec db_exec(Sqlitex.connection(), iodata()) :: {:ok, [tuple()]} | {:error, any()}
   defp db_exec(db, sql) do
     case :esqlite3.q(sql, db) do
       {:error, _} = error ->
@@ -426,6 +447,9 @@ defmodule Sqlitex.Statement do
       result ->
         {:ok, result}
     end
+  catch
+    :throw, :too_many_tries ->
+      {:error, {:busy, "Sqlite database is busy"}}
   end
 
   defp random_id, do: :rand.uniform() |> Float.to_string() |> String.slice(2..10)

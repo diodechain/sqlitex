@@ -5,24 +5,29 @@ defmodule Sqlitex.Mixfile do
     [
       app: :sqlitex,
       version: "1.7.0",
-      elixir: "~> 1.4",
+      elixir: "~> 1.15",
       deps: deps(),
       package: package(),
       source_url: "https://github.com/elixir-sqlite/sqlitex",
       test_coverage: [tool: ExCoveralls],
-      preferred_cli_env: [
-        coveralls: :test,
-        "coveralls.circle": :test,
-        "coveralls.detail": :test,
-        "coveralls.post": :test,
-        "coveralls.html": :test
-      ],
       description: """
       A thin Elixir wrapper around esqlite
       """,
       dialyzer: [plt_add_deps: :transitive],
       # The main page in the docs
       docs: [main: "readme", extras: ["README.md"]]
+    ]
+  end
+
+  def cli do
+    [
+      preferred_envs: [
+        coveralls: :test,
+        "coveralls.circle": :test,
+        "coveralls.detail": :test,
+        "coveralls.post": :test,
+        "coveralls.html": :test
+      ]
     ]
   end
 
@@ -35,8 +40,8 @@ defmodule Sqlitex.Mixfile do
   defp deps do
     [
       {:esqlite, github: "diodechain/esqlite", ref: "diode/stable"},
-      {:decimal, "~> 1.7"},
-      {:credo, "~> 0.10", only: [:dev, :test]},
+      {:decimal, "~> 2.0 or ~> 3.0"},
+      {:credo, "~> 1.7", only: [:dev, :test]},
       {:dialyxir, "~> 1.0.0-rc.4", only: [:dev, :test], runtime: false},
       {:excoveralls, "~> 0.10", only: :test},
       {:ex_doc, "~> 0.20", only: :docs, runtime: false},

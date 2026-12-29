@@ -2,11 +2,11 @@ defmodule Sqlitex.Server.StatementCache do
   @moduledoc """
   Implements a least-recently used (LRU) cache for prepared SQLite statements.
 
-  Caches a fixed number of prepared statements and purges the statements which
-  were least-recently used when that limit is exceeded.
+  Caches a fixed number of prepared statements and purges the least-recently used
+  statement when that limit would be exceeded.
   """
 
-  defstruct db: false, limit: 1, cached_stmts: %{}
+  defstruct db: false, limit: 1, cached_stmts: %{}, access: %{}, counter: 0
 
   @doc """
   Creates a new prepared statement cache.
@@ -20,15 +20,15 @@ defmodule Sqlitex.Server.StatementCache do
   the updated statement cache and a prepared SQL statement.
 
   If possible, reuses an existing prepared statement. If not, prepares the statement
-  and adds it to the cache, possibly removing the least-recently used prepared
-  statement if the designated cache size limit would be exceeded.
+  and adds it to the cache, evicting the least-recently used prepared statement if
+  the cache is already at its configured limit.
 
   Will return `{:error, reason}` if SQLite is unable to prepare the statement.
   """
   def prepare(%__MODULE__{cached_stmts: cached_stmts} = cache, sql, opts \\ [])
       when is_binary(sql) and byte_size(sql) > 0 do
     case Map.fetch(cached_stmts, sql) do
-      {:ok, stmt} -> {update_cache_for_read(cache, sql), stmt}
+      {:ok, stmt} -> {touch(cache, sql), stmt}
       :error -> prepare_new_statement(cache, sql, opts)
     end
   end
@@ -36,49 +36,57 @@ defmodule Sqlitex.Server.StatementCache do
   defp prepare_new_statement(%__MODULE__{db: db} = cache, sql, opts) do
     case Sqlitex.Statement.prepare(db, sql, opts) do
       {:ok, prepared} ->
-        cache =
-          cache
-          |> store_new_stmt(sql, prepared)
-          |> update_cache_for_read(sql)
-          |> purge_cache_if_full
-
-        {cache, prepared}
+        {store_new_stmt(cache, sql, prepared), prepared}
 
       error ->
         error
     end
   end
 
-  defp store_new_stmt(%__MODULE__{cached_stmts: cached_stmts} = cache, sql, prepared) do
-    %{cache | cached_stmts: Map.put(cached_stmts, sql, prepared)}
-  end
-
-  defp purge_cache_if_full(
+  defp store_new_stmt(
          %__MODULE__{
            limit: limit,
-           cached_stmts: cached_stmts
-         } = cache
+           cached_stmts: cached_stmts,
+           access: access,
+           counter: counter
+         } = cache,
+         sql,
+         prepared
        ) do
-    if map_size(cached_stmts) > 2 * limit do
-      cached_stmts =
-        Enum.sort_by(cached_stmts, fn {_sql, stmt} -> stmt.last_used end, :desc)
-        |> Enum.take(limit)
-        |> Map.new()
+    {cached_stmts, access} =
+      if map_size(cached_stmts) >= limit do
+        victim = find_lru_key(:maps.iterator(access), nil, nil)
+        {Map.delete(cached_stmts, victim), Map.delete(access, victim)}
+      else
+        {cached_stmts, access}
+      end
 
-      %{cache | cached_stmts: cached_stmts}
-    else
+    next = counter + 1
+
+    %{
       cache
-    end
+      | cached_stmts: Map.put(cached_stmts, sql, prepared),
+        access: Map.put(access, sql, next),
+        counter: next
+    }
   end
 
-  defp purge_cache_if_full(cache), do: cache
+  defp touch(%__MODULE__{access: access, counter: counter} = cache, sql) do
+    next = counter + 1
+    %{cache | access: Map.put(access, sql, next), counter: next}
+  end
 
-  defp update_cache_for_read(cache = %__MODULE__{cached_stmts: cached_stmts}, sql) do
-    cached_stmts =
-      Map.update!(cached_stmts, sql, fn
-        stmt -> %{stmt | last_used: System.os_time(:millisecond)}
-      end)
+  defp find_lru_key(iter, min_key, min_seq) do
+    case :maps.next(iter) do
+      :none ->
+        min_key
 
-    %{cache | cached_stmts: cached_stmts}
+      {key, seq, next_iter} ->
+        if min_seq == nil or seq < min_seq do
+          find_lru_key(next_iter, key, seq)
+        else
+          find_lru_key(next_iter, min_key, min_seq)
+        end
+    end
   end
 end

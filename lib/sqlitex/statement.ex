@@ -73,6 +73,7 @@ defmodule Sqlitex.Statement do
             returning: nil,
             column_names: [],
             column_types: [],
+            compiled_types: [],
             last_used: 0
 
   alias Sqlitex.Config
@@ -189,7 +190,7 @@ defmodule Sqlitex.Statement do
 
       raw_data ->
         into = Keyword.get(opts, :into, [])
-        {:ok, Row.from(statement.column_types, statement.column_names, raw_data, into)}
+        {:ok, Row.from_compiled(statement.compiled_types, statement.column_names, raw_data, into)}
     end
   end
 
@@ -202,11 +203,11 @@ defmodule Sqlitex.Statement do
   end
 
   @doc """
-  Same as `fetch_all/3` but raises a Sqlitex.Statement.FetchAllError on error.
+  Same as `fetch_all/2` but raises a Sqlitex.Statement.FetchAllError on error.
 
   Returns the results otherwise.
   """
-  def fetch_all!(statement, opts) do
+  def fetch_all!(statement, opts \\ []) do
     case fetch_all(statement, opts) do
       {:ok, results} -> results
       {:error, reason} -> raise Sqlitex.Statement.FetchAllError, reason: reason
@@ -234,10 +235,24 @@ defmodule Sqlitex.Statement do
   def exec(statement, opts \\ []) do
     case :esqlite3.step(statement.statement, Config.db_timeout(opts)) do
       # esqlite3.step returns some odd values, so let's translate them:
-      :"$done" -> :ok
-      :"$busy" -> {:error, {:busy, "Sqlite database is busy"}}
-      other -> other
+      :"$done" ->
+        :ok
+
+      :"$busy" ->
+        reset_quietly(statement.statement)
+        {:error, {:busy, "Sqlite database is busy"}}
+
+      {:error, _} = error ->
+        reset_quietly(statement.statement)
+        error
+
+      other ->
+        other
     end
+  catch
+    :throw, :too_many_tries ->
+      reset_quietly(statement.statement)
+      {:error, {:busy, "Sqlite database is busy"}}
   end
 
   @doc """
@@ -277,7 +292,8 @@ defmodule Sqlitex.Statement do
       |> :esqlite3.column_types(timeout)
       |> Tuple.to_list()
 
-    {:ok, %Sqlitex.Statement{statement | column_types: types}}
+    {:ok,
+     %Sqlitex.Statement{statement | column_types: types, compiled_types: Row.compile_types(types)}}
   end
 
   defp translate_bindings(params) do
@@ -288,7 +304,7 @@ defmodule Sqlitex.Statement do
       date = {_yr, _mo, _da} -> date_to_string(date)
       time = {_hr, _mi, _se, _usecs} -> time_to_string(time)
       datetime = {{_yr, _mo, _da}, {_hr, _mi, _se, _usecs}} -> datetime_to_string(datetime)
-      %Decimal{sign: sign, coef: coef, exp: exp} -> sign * coef * :math.pow(10, exp)
+      %Decimal{} = decimal -> Decimal.to_float(decimal)
       other -> other
     end)
   end
@@ -314,26 +330,31 @@ defmodule Sqlitex.Statement do
   end
 
   defp zero_pad(num, len) do
-    str = Integer.to_string(num)
-    String.duplicate("0", len - String.length(str)) <> str
+    num |> Integer.to_string() |> String.pad_leading(len, "0")
   end
 
   # --- Returning clause support
 
   @pseudo_returning_statement ~r(\s*;--RETURNING\s+ON\s+)i
 
+  defp has_returning_marker?(sql) when is_binary(sql), do: :binary.match(sql, ";--") != :nomatch
+  defp has_returning_marker?(sql), do: sql |> IO.iodata_to_binary() |> has_returning_marker?()
+
   defp extract_returning_clause(statement, sql) do
-    if Regex.match?(@pseudo_returning_statement, sql) do
+    if has_returning_marker?(sql) and Regex.match?(@pseudo_returning_statement, sql) do
       [_, returning_clause] = Regex.split(@pseudo_returning_statement, sql, parts: 2)
 
       case parse_return_contents(returning_clause) do
         {_table, cols, _command, _ref} = info ->
+          types = Enum.map(cols, fn _ -> nil end)
+
           {:ok,
            %{
              statement
              | returning: info,
                column_names: Enum.map(cols, &String.to_atom/1),
-               column_types: Enum.map(cols, fn _ -> nil end)
+               column_types: types,
+               compiled_types: Row.compile_types(types)
            }}
 
         err ->
@@ -364,21 +385,22 @@ defmodule Sqlitex.Statement do
   end
 
   defp returning_query(%__MODULE__{database: db} = stmt, opts) do
+    timeout = Config.db_timeout(opts)
     sp = "sp_#{random_id()}"
 
-    with {:ok, _} <- db_exec(db, "SAVEPOINT #{sp}") do
-      case returning_query_in_savepoint(sp, stmt, opts) do
+    with {:ok, _} <- db_exec(db, "SAVEPOINT #{sp}", timeout) do
+      case returning_query_in_savepoint(sp, stmt, opts, timeout) do
         {:error, _} = error ->
-          rollback(db, sp)
+          rollback(db, sp, timeout)
           error
 
         result ->
-          case db_exec(db, "RELEASE #{sp}") do
+          case db_exec(db, "RELEASE #{sp}", timeout) do
             {:ok, _} ->
               result
 
             {:error, _} = error ->
-              rollback(db, sp)
+              rollback(db, sp, timeout)
               error
           end
       end
@@ -388,7 +410,8 @@ defmodule Sqlitex.Statement do
   defp returning_query_in_savepoint(
          sp,
          %__MODULE__{database: db, statement: statement, returning: {table, cols, cmd, ref}},
-         opts
+         opts,
+         timeout
        ) do
     temp_table = "t_#{random_id()}"
     temp_fields = Enum.join(cols, ", ")
@@ -404,43 +427,55 @@ defmodule Sqlitex.Statement do
 
     column_names = Enum.join(cols, ", ")
 
-    with {:ok, _} <- db_exec(db, "CREATE TEMP TABLE #{temp_table} (#{temp_fields})"),
-         {:ok, _} <- db_exec(db, trigger),
+    with {:ok, _} <- db_exec(db, "CREATE TEMP TABLE #{temp_table} (#{temp_fields})", timeout),
+         {:ok, _} <- db_exec(db, trigger, timeout),
          result when is_list(result) <- fetchall(statement, opts),
-         {:ok, rows} <- db_exec(db, "SELECT #{column_names} FROM #{temp_table}"),
-         {:ok, _} <- db_exec(db, "DROP TRIGGER IF EXISTS #{trigger_name}"),
-         {:ok, _} <- db_exec(db, "DROP TABLE IF EXISTS #{temp_table}") do
+         {:ok, rows} <- db_exec(db, "SELECT #{column_names} FROM #{temp_table}", timeout),
+         {:ok, _} <- db_exec(db, "DROP TRIGGER IF EXISTS #{trigger_name}", timeout),
+         {:ok, _} <- db_exec(db, "DROP TABLE IF EXISTS #{temp_table}", timeout) do
       rows
     end
   rescue
     e ->
-      rollback(db, sp)
+      rollback(db, sp, timeout)
       reraise e, __STACKTRACE__
   catch
-    :throw, {:error, :timeout, _ref} = timeout ->
-      throw(timeout)
+    :throw, {:error, :timeout, _ref} = timeout_err ->
+      throw(timeout_err)
 
     :throw, value ->
-      rollback(db, sp)
+      rollback(db, sp, timeout)
       throw(value)
   end
 
   defp fetchall(statement, opts) do
-    :esqlite3.fetchall(statement, Config.db_chunk_size(opts), Config.db_timeout(opts))
+    case :esqlite3.fetchall(statement, Config.db_chunk_size(opts), Config.db_timeout(opts)) do
+      {:error, _} = error ->
+        reset_quietly(statement)
+        error
+
+      rows ->
+        rows
+    end
   catch
     :throw, :too_many_tries ->
-      _ = :esqlite3.reset(statement)
+      reset_quietly(statement)
       {:error, {:busy, "Sqlite database is busy"}}
   end
 
-  defp rollback(db, sp) do
-    {:ok, _} = db_exec(db, "ROLLBACK TO SAVEPOINT #{sp}")
-    {:ok, _} = db_exec(db, "RELEASE #{sp}")
+  defp reset_quietly(statement) do
+    _ = :esqlite3.reset(statement)
+    :ok
   end
 
-  @spec db_exec(Sqlitex.connection(), iodata()) :: {:ok, [tuple()]} | {:error, any()}
-  defp db_exec(db, sql) do
-    case :esqlite3.q(sql, db) do
+  defp rollback(db, sp, timeout) do
+    {:ok, _} = db_exec(db, "ROLLBACK TO SAVEPOINT #{sp}", timeout)
+    {:ok, _} = db_exec(db, "RELEASE #{sp}", timeout)
+  end
+
+  @spec db_exec(Sqlitex.connection(), iodata(), timeout()) :: {:ok, [tuple()]} | {:error, any()}
+  defp db_exec(db, sql, timeout) do
+    case :esqlite3.q(sql, [], db, timeout) do
       {:error, _} = error ->
         error
 
@@ -452,5 +487,5 @@ defmodule Sqlitex.Statement do
       {:error, {:busy, "Sqlite database is busy"}}
   end
 
-  defp random_id, do: :rand.uniform() |> Float.to_string() |> String.slice(2..10)
+  defp random_id, do: "#{System.unique_integer([:positive])}_#{:rand.uniform(1_000_000_000)}"
 end

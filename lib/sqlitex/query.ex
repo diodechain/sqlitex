@@ -32,10 +32,6 @@ defmodule Sqlitex.Query do
   * {:error, _} on failure.
   """
 
-  if Version.compare(System.version(), "1.3.0") == :lt do
-    @type charlist :: char_list
-  end
-
   @spec query(Sqlitex.connection(), String.t() | charlist) :: {:ok, [keyword]} | {:error, term()}
   @spec query(Sqlitex.connection(), String.t() | charlist, [{atom, term}]) ::
           {:ok, [keyword]} | {:error, term()}

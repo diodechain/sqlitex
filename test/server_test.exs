@@ -216,4 +216,84 @@ defmodule Sqlitex.ServerTest do
     assert Server.query(server, "select id from foo order by id") ==
              {:ok, [[{:id, 1}], [{:id, 3}]]}
   end
+
+  test "init preserves statements cached during init callback and cleans process dict on error" do
+    alias Sqlitex.Server
+
+    {:ok, server} =
+      Server.start_link(~c":memory:",
+        init: fn pid ->
+          :ok = Server.exec(pid, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+          {:ok, _} = Server.prepare(pid, "SELECT id FROM t WHERE id = ?1")
+        end
+      )
+
+    on_exit(fn -> if Process.alive?(server), do: Server.stop(server) end)
+
+    {_db, cache, _config} = :sys.get_state(server)
+    assert Map.has_key?(cache.cached_stmts, "SELECT id FROM t WHERE id = ?1")
+    {:dictionary, dict} = Process.info(server, :dictionary)
+    refute List.keymember?(dict, {:state, server}, 0)
+
+    Process.flag(:trap_exit, true)
+
+    assert {:error, {%RuntimeError{message: "init fail"}, _}} =
+             Server.start_link(~c":memory:",
+               init: fn _pid -> raise "init fail" end
+             )
+  end
+
+  test "query_async handles batches, invalid SQL, and SELECT without corrupting state" do
+    alias Sqlitex.Server
+
+    {:ok, server} = Server.start_link(~c":memory:", db_timeout: 1_000)
+    on_exit(fn -> if Process.alive?(server), do: Server.stop(server) end)
+
+    :ok = Server.exec(server, "CREATE TABLE q (id INTEGER PRIMARY KEY, val TEXT)")
+
+    # Send a batch including a valid insert, a bad SQL query, and a SELECT
+    Server.query_async(server, "INSERT INTO q VALUES (1, 'a')")
+    Server.query_async(server, "INSERT INTO bogus_table VALUES (99)")
+    Server.query_async(server, "SELECT val FROM q WHERE id = 1")
+    Server.query_async(server, "INSERT INTO q VALUES (2, 'b')")
+
+    # Synchronous barrier guarantees async messages have drained
+    assert {:ok, [[id: 1, val: "a"], [id: 2, val: "b"]]} =
+             Server.query(server, "SELECT id, val FROM q ORDER BY id")
+
+    # Statement cache must not contain BEGIN/COMMIT transaction control statements
+    {_db, cache, _config} = :sys.get_state(server)
+    refute Map.has_key?(cache.cached_stmts, "BEGIN TRANSACTION")
+    refute Map.has_key?(cache.cached_stmts, "COMMIT TRANSACTION")
+
+    # Server must still accept normal transactions cleanly
+    assert {:ok, :ok} =
+             Server.with_transaction(server, fn db ->
+               Server.exec(db, "INSERT INTO q VALUES (3, 'c')")
+             end)
+  end
+
+  test "exec, prepare, and with_transaction forward per-call opts and legacy tuples still work" do
+    alias Sqlitex.Server
+
+    {:ok, server} = Server.start_link(~c":memory:")
+    on_exit(fn -> if Process.alive?(server), do: Server.stop(server) end)
+
+    assert :ok = Server.exec(server, "CREATE TABLE opts_t (id INTEGER)", db_timeout: 2_000)
+
+    assert {:ok, %{columns: [:id]}} =
+             Server.prepare(server, "SELECT id FROM opts_t", db_timeout: 2_000)
+
+    assert {:ok, :ok} =
+             Server.with_transaction(
+               server,
+               fn db -> Server.exec(db, "INSERT INTO opts_t VALUES (1)") end,
+               db_timeout: 2_000
+             )
+
+    # Backwards-compatible legacy direct GenServer.call tuples
+    assert :ok = GenServer.call(server, {:exec, "INSERT INTO opts_t VALUES (2)"})
+    assert {:ok, %{columns: [:id]}} = GenServer.call(server, {:prepare, "SELECT id FROM opts_t"})
+    assert {:ok, [[id: 1], [id: 2]]} = Server.query(server, "SELECT id FROM opts_t ORDER BY id")
+  end
 end

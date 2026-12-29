@@ -1,8 +1,4 @@
 defmodule Sqlitex do
-  if Version.compare(System.version(), "1.3.0") == :lt do
-    @type charlist :: char_list
-  end
-
   @type connection :: {:connection, reference(), reference()}
   @type string_or_charlist :: String.t() | charlist
   @type sqlite_error :: {:error, {:sqlite_error, charlist}}
@@ -74,9 +70,12 @@ defmodule Sqlitex do
 
   def with_db(path, fun, opts \\ []) do
     {:ok, db} = open(path, opts)
-    res = fun.(db)
-    close(db, opts)
-    res
+
+    try do
+      fun.(db)
+    after
+      close(db, opts)
+    end
   end
 
   @doc """

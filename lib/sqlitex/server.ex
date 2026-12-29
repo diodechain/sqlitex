@@ -16,13 +16,13 @@ defmodule Sqlitex.Server do
   iex> Sqlitex.Server.query(:example, "SELECT * FROM t ORDER BY a LIMIT 1", into: %{})
   {:ok, [%{a: 1, b: 1}]}
   iex> Sqlitex.Server.query_rows(:example, "SELECT * FROM t ORDER BY a LIMIT 2")
-  {:ok, %{rows: [[1, 1], [2, 2]], columns: [:a, :b], types: [:INTEGER, :INTEGER]}}
+  {:ok, %{rows: [[1, 1], [2, 2]], columns: [:a, :b], types: [:integer, :integer], changes: 3}}
   iex> Sqlitex.Server.prepare(:example, "SELECT * FROM t")
-  {:ok, %{columns: [:a, :b], types: [:INTEGER, :INTEGER]}}
+  {:ok, %{columns: [:a, :b], types: [:integer, :integer]}}
     # Subsequent queries using this exact statement will now operate more efficiently
     # because this statement has been cached.
   iex> Sqlitex.Server.prepare(:example, "INVALID SQL")
-  {:error, {:sqlite_error, 'near "INVALID": syntax error'}}
+  {:error, {:sqlite_error, ~c'near "INVALID": syntax error'}}
   iex> Sqlitex.Server.stop(:example)
   :ok
   iex> :timer.sleep(10) # wait for the process to exit asynchronously
@@ -72,27 +72,38 @@ defmodule Sqlitex.Server do
 
     config = [
       db_timeout: db_timeout || Config.db_timeout(opts),
-      db_chunk_size: db_chunk_size || Config.db_chunk_size(opts),
-      init: init
+      db_chunk_size: db_chunk_size || Config.db_chunk_size(opts)
     ]
 
-    GenServer.start_link(__MODULE__, {db_path, stmt_cache_size, config}, opts)
+    GenServer.start_link(__MODULE__, {db_path, stmt_cache_size, config, init}, opts)
   end
 
   ## GenServer callbacks
 
-  def init({db_path, stmt_cache_size, config})
+  def init({db_path, stmt_cache_size, config}) do
+    {init, config} = Keyword.pop(config, :init)
+    init({db_path, stmt_cache_size, config, init})
+  end
+
+  def init({db_path, stmt_cache_size, config, init})
       when is_integer(stmt_cache_size) and stmt_cache_size > 0 do
     case Sqlitex.open(db_path, config) do
       {:ok, db} ->
-        state = {db, __MODULE__.StatementCache.new(db, stmt_cache_size), config}
-        init = Keyword.get(config, :init)
+        state = {db, Cache.new(db, stmt_cache_size), config}
 
-        if init != nil do
-          Process.put({:state, self()}, state)
-          init.(self())
-          Process.delete({:state, self()})
-        end
+        state =
+          if init != nil do
+            Process.put({:state, self()}, state)
+
+            try do
+              init.(self())
+              Process.get({:state, self()})
+            after
+              Process.delete({:state, self()})
+            end
+          else
+            state
+          end
 
         {:ok, state}
 
@@ -101,27 +112,35 @@ defmodule Sqlitex.Server do
     end
   end
 
-  def handle_call({:exec, sql}, _from, {db, stmt_cache, config}) do
-    result = Sqlitex.exec(db, sql, config)
+  def handle_call({:exec, sql}, from, state) do
+    handle_call({:exec, sql, []}, from, state)
+  end
+
+  def handle_call({:exec, sql, opts}, _from, {db, stmt_cache, config}) do
+    result = Sqlitex.exec(db, sql, merge_opts(config, opts))
     {:reply, result, {db, stmt_cache, config}}
   end
 
   def handle_call({:query, sql, opts}, _from, {db, stmt_cache, config}) do
-    case query_impl(sql, stmt_cache, Keyword.merge(config, opts)) do
+    case query_impl(sql, stmt_cache, merge_opts(config, opts)) do
       {:ok, result, new_cache} -> {:reply, {:ok, result}, {db, new_cache, config}}
       err -> {:reply, err, {db, stmt_cache, config}}
     end
   end
 
   def handle_call({:query_rows, sql, opts}, _from, {db, stmt_cache, config}) do
-    case query_rows_impl(sql, stmt_cache, Keyword.merge(config, opts)) do
+    case query_rows_impl(sql, stmt_cache, merge_opts(config, opts)) do
       {:ok, result, new_cache} -> {:reply, {:ok, result}, {db, new_cache, config}}
       err -> {:reply, err, {db, stmt_cache, config}}
     end
   end
 
-  def handle_call({:prepare, sql}, _from, {db, stmt_cache, config}) do
-    case prepare_impl(sql, stmt_cache, config) do
+  def handle_call({:prepare, sql}, from, state) do
+    handle_call({:prepare, sql, []}, from, state)
+  end
+
+  def handle_call({:prepare, sql, opts}, _from, {db, stmt_cache, config}) do
+    case prepare_impl(sql, stmt_cache, merge_opts(config, opts)) do
       {:ok, result, new_cache} -> {:reply, {:ok, result}, {db, new_cache, config}}
       err -> {:reply, err, {db, stmt_cache, config}}
     end
@@ -133,35 +152,52 @@ defmodule Sqlitex.Server do
   end
 
   def handle_call({:set_update_hook, pid, opts}, _from, {db, stmt_cache, config}) do
-    result = Sqlitex.set_update_hook(db, pid, Keyword.merge(config, opts))
+    result = Sqlitex.set_update_hook(db, pid, merge_opts(config, opts))
     {:reply, result, {db, stmt_cache, config}}
   end
 
-  def handle_call({:with_transaction, fun}, _from, {db, _stmt_cache, config} = state) do
+  def handle_call({:with_transaction, fun}, from, state) do
+    handle_call({:with_transaction, fun, []}, from, state)
+  end
+
+  def handle_call({:with_transaction, fun, opts}, _from, {db, _stmt_cache, config} = state) do
     Process.put({:state, self()}, state)
 
     try do
-      result = do_with_transaction(db, fun, config)
+      result = do_with_transaction(db, fun, merge_opts(config, opts))
       {:reply, result, Process.get({:state, self()})}
     after
       Process.delete({:state, self()})
     end
   end
 
-  def handle_info({:query, sql, opts}, state) do
+  def handle_info({:query, sql, opts}, {db, _stmt_cache, config} = state) do
     queries = collect(100, [{sql, opts}])
 
     state =
-      if length(queries) > 1 do
-        queries = [
-          {"BEGIN TRANSACTION", []} | Enum.reverse([{"COMMIT TRANSACTION", []} | queries])
-        ]
+      case queries do
+        [{single_sql, single_opts}] ->
+          async_query_impl(state, single_sql, merge_opts(config, single_opts))
 
-        Enum.reduce(queries, state, fn {sql, opts}, state ->
-          async_query_impl(state, sql, opts)
-        end)
-      else
-        async_query_impl(state, sql, opts)
+        _multiple ->
+          ordered = Enum.reverse(queries)
+
+          case Sqlitex.with_transaction(
+                 db,
+                 fn _db ->
+                   Enum.reduce(ordered, state, fn {q_sql, q_opts}, acc_state ->
+                     async_query_impl(acc_state, q_sql, merge_opts(config, q_opts))
+                   end)
+                 end,
+                 config
+               ) do
+            {:ok, new_state} ->
+              new_state
+
+            err ->
+              Logger.warning("Async SQL batch transaction failed: #{inspect(err)}")
+              state
+          end
       end
 
     {:noreply, state}
@@ -184,7 +220,7 @@ defmodule Sqlitex.Server do
   Returns the results otherwise.
   """
   def exec(pid, sql, opts \\ []) do
-    call(pid, {:exec, sql}, opts)
+    call(pid, {:exec, sql, opts}, opts)
   end
 
   @doc """
@@ -229,16 +265,16 @@ defmodule Sqlitex.Server do
   cached in the Server process. If a subsequent call to `query/3` or `query_rows/3`
   is made with a matching SQL statement, the prepared statement is reused.
 
-  Prepared statements are purged from the cache when the cache exceeds a preset
+  Prepared statements are purged from the cache when the cache exceeds the configured
   limit (20 statements by default).
 
   Returns summary information about the prepared statement.
   `{:ok, %{columns: [:column1_name, :column2_name,... ], types: [:column1_type, ...]}}`
-  on success or `{:error, {:reason_code, 'SQLite message'}}` if the statement
+  on success or `{:error, {:reason_code, ~c'SQLite message'}}` if the statement
   could not be prepared.
   """
   def prepare(pid, sql, opts \\ []) do
-    call(pid, {:prepare, sql}, opts)
+    call(pid, {:prepare, sql, opts}, opts)
   end
 
   def create_table(pid, name, table_opts \\ [], cols) do
@@ -271,7 +307,7 @@ defmodule Sqlitex.Server do
       {:ok, [[{:id, 42}]]}
   """
   def with_transaction(pid, fun, opts \\ []) do
-    case call(pid, {:with_transaction, fun}, opts) do
+    case call(pid, {:with_transaction, fun, opts}, opts) do
       {:rescued, error, trace} ->
         Kernel.reraise(error, trace)
 
@@ -284,6 +320,9 @@ defmodule Sqlitex.Server do
   end
 
   ## Helpers
+  defp merge_opts(config, []), do: config
+  defp merge_opts(config, opts), do: Keyword.merge(config, opts)
+
   defp call(nil, _command, _opts) do
     throw(:no_such_process)
   end
@@ -298,10 +337,10 @@ defmodule Sqlitex.Server do
       state = Process.get(key)
 
       case command do
-        {:with_transaction, fun} ->
+        {:with_transaction, fun, tx_opts} ->
           {db, _stmt_cache, config} = state
 
-          case do_with_transaction(db, fun, config) do
+          case do_with_transaction(db, fun, merge_opts(config, tx_opts)) do
             {:rescued, error, trace} -> Kernel.reraise(error, trace)
             {:thrown, value} -> throw(value)
             other -> other
@@ -346,11 +385,33 @@ defmodule Sqlitex.Server do
     end
   end
 
-  defp async_query_impl({db, stmt_cache, config}, sql, opts) do
-    with {%Cache{} = new_cache, stmt} <- Cache.prepare(stmt_cache, sql, opts),
-         {:ok, stmt} <- Statement.bind_values(stmt, Keyword.get(opts, :bind, []), opts),
-         :ok <- Statement.exec!(stmt, opts),
-         do: {db, new_cache, config}
+  defp async_query_impl({db, stmt_cache, config} = state, sql, opts) do
+    case Cache.prepare(stmt_cache, sql, opts) do
+      {%Cache{} = new_cache, stmt} ->
+        case Statement.bind_values(stmt, Keyword.get(opts, :bind, []), opts) do
+          {:ok, stmt} ->
+            case Statement.exec(stmt, opts) do
+              :ok ->
+                {db, new_cache, config}
+
+              {:row, _row} ->
+                _ = :esqlite3.reset(stmt.statement)
+                {db, new_cache, config}
+
+              err ->
+                Logger.warning("Async SQL exec failed for #{sql}: #{inspect(err)}")
+                {db, new_cache, config}
+            end
+
+          err ->
+            Logger.warning("Async SQL bind failed for #{sql}: #{inspect(err)}")
+            {db, new_cache, config}
+        end
+
+      err ->
+        Logger.warning("Async SQL prepare failed for #{sql}: #{inspect(err)}")
+        state
+    end
   end
 
   def warn_threshold(ms) when is_integer(ms) do
@@ -362,7 +423,9 @@ defmodule Sqlitex.Server do
   end
 
   defp warn_slow(sql, fun) do
-    {time, ret} = :timer.tc(fun)
+    t0 = System.monotonic_time(:microsecond)
+    ret = fun.()
+    time = System.monotonic_time(:microsecond) - t0
 
     if time > warn_threshold() do
       Logger.warning("SLOW Sql: #{sql} took #{div(time, 10_000) / 100}s")

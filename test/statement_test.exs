@@ -197,4 +197,59 @@ defmodule Sqlitex.StatementTest do
       |> Sqlitex.Statement.exec!(db_timeout: 1_000)
     end
   end
+
+  test "fetch_all!/1 works with default opts" do
+    {:ok, db} = Sqlitex.open(":memory:")
+    on_exit(fn -> Sqlitex.close(db) end)
+
+    result =
+      db
+      |> Sqlitex.Statement.prepare!("PRAGMA user_version;")
+      |> Sqlitex.Statement.fetch_all!()
+
+    assert result == [[user_version: 0]]
+  end
+
+  test "exec/2 resets statement on error so it can be reused" do
+    {:ok, db} = Sqlitex.open(":memory:")
+    on_exit(fn -> Sqlitex.close(db) end)
+
+    :ok = Sqlitex.exec(db, "CREATE TABLE uniq_t (id INTEGER PRIMARY KEY)")
+    stmt = Sqlitex.Statement.prepare!(db, "INSERT INTO uniq_t VALUES (?1)")
+
+    assert {:ok, _} = Sqlitex.Statement.bind_values(stmt, [1])
+    assert :ok = Sqlitex.Statement.exec(stmt)
+
+    # Duplicate key triggers constraint error; statement must be reset and reusable
+    assert {:ok, _} = Sqlitex.Statement.bind_values(stmt, [1])
+    assert {:error, {:constraint, _}} = Sqlitex.Statement.exec(stmt)
+
+    assert {:ok, _} = Sqlitex.Statement.bind_values(stmt, [2])
+    assert :ok = Sqlitex.Statement.exec(stmt)
+    assert Sqlitex.query!(db, "SELECT id FROM uniq_t ORDER BY id") == [[id: 1], [id: 2]]
+  end
+
+  test "time_to_string pads cleanly even when digits exceed target width" do
+    assert Sqlitex.Statement.time_to_string({1, 2, 3, 45}) == "01:02:03.000045"
+    assert Sqlitex.Statement.time_to_string({1, 2, 3, 1_234_567}) == "01:02:03.1234567"
+  end
+
+  test "multiple RETURNING queries generate unique SQL identifiers cleanly" do
+    {:ok, db} = Sqlitex.open(":memory:")
+    on_exit(fn -> Sqlitex.close(db) end)
+
+    :ok = Sqlitex.exec(db, "CREATE TABLE rx(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
+
+    stmt =
+      Sqlitex.Statement.prepare!(db, "INSERT INTO rx(v) VALUES (?1) ;--RETURNING ON INSERT rx,id")
+
+    ids =
+      for i <- 1..20 do
+        {:ok, stmt} = Sqlitex.Statement.bind_values(stmt, ["v#{i}"])
+        [[id: id]] = Sqlitex.Statement.fetch_all!(stmt, db_timeout: 1_000)
+        id
+      end
+
+    assert ids == Enum.to_list(1..20)
+  end
 end

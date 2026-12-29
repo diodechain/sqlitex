@@ -251,7 +251,7 @@ defmodule Sqlitex.Test do
     {:ok, []} = Sqlitex.query(db, "INSERT INTO t VALUES (?)", bind: [1])
 
     assert_raise Sqlitex.QueryError,
-                 "Query failed: {:sqlite_error, 'no such column: nope'}",
+                 ~s(Query failed: {:sqlite_error, ~c"no such column: nope"}),
                  fn ->
                    [_res] = Sqlitex.query!(db, "SELECT nope from t")
                  end
@@ -268,7 +268,7 @@ defmodule Sqlitex.Test do
     %{rows: rows, columns: columns, types: types} = result
     assert rows == [[25, "Slothstronauts"]]
     assert columns == [:id, :name]
-    assert types == [:INTEGER, :"varchar(255)"]
+    assert types == [:integer, :"varchar(255)"]
   end
 
   test "query_rows return {:error, reason}", context do
@@ -287,26 +287,31 @@ defmodule Sqlitex.Test do
     %{rows: rows, columns: columns, types: types} = result
     assert rows == [[25, "Slothstronauts"]]
     assert columns == [:id, :name]
-    assert types == [:INTEGER, :"varchar(255)"]
+    assert types == [:integer, :"varchar(255)"]
   end
 
   test "query_rows! raises on error", context do
-    assert_raise Sqlitex.QueryError, "Query failed: {:sqlite_error, 'no such column: wat'}", fn ->
-      [_res] = Sqlitex.query_rows!(context[:golf_db], "SELECT wat FROM players")
-    end
+    assert_raise Sqlitex.QueryError,
+                 ~s(Query failed: {:sqlite_error, ~c"no such column: wat"}),
+                 fn ->
+                   [_res] = Sqlitex.query_rows!(context[:golf_db], "SELECT wat FROM players")
+                 end
   end
 
   test "server query times out" do
     {:ok, conn} = Sqlitex.Server.start_link(":memory:")
+    on_exit(fn -> if Process.alive?(conn), do: Sqlitex.Server.stop(conn) end)
 
     assert match?(
              {:timeout, _},
              catch_exit(Sqlitex.Server.query(conn, "SELECT * FROM sqlite_master", timeout: 0))
            )
 
-    # wait for the timed-out message
+    # drain the late timed-out reply if it arrives
     receive do
-      msg -> msg
+      _msg -> :ok
+    after
+      1_000 -> :ok
     end
   end
 
@@ -386,5 +391,38 @@ defmodule Sqlitex.Test do
     end
 
     assert Sqlitex.query(db, "select * from foo") == {:ok, []}
+  end
+
+  test "with_db closes connection on raise" do
+    parent = self()
+
+    assert_raise RuntimeError, "boom", fn ->
+      Sqlitex.with_db(":memory:", fn db ->
+        send(parent, {:db, db})
+        raise "boom"
+      end)
+    end
+
+    assert_receive {:db, db}
+    # Querying a closed connection must fail rather than succeeding on a leaked handle.
+    assert {:error, _} = Sqlitex.exec(db, "SELECT 1")
+  end
+
+  test "decimal negative and small exponent binding round-trips accurately" do
+    {:ok, db} = Sqlitex.open(":memory:")
+    on_exit(fn -> Sqlitex.close(db) end)
+    :ok = Sqlitex.exec(db, "CREATE TABLE t (id INTEGER, f DECIMAL)")
+
+    samples = [Decimal.new("0.01"), Decimal.new("-123.456"), Decimal.new("0")]
+
+    for {d, id} <- Enum.with_index(samples, 1) do
+      {:ok, []} = Sqlitex.query(db, "INSERT INTO t VALUES (?1, ?2)", bind: [id, d])
+    end
+
+    rows = Sqlitex.query!(db, "SELECT f FROM t ORDER BY id")
+
+    for {[f: got], expected} <- Enum.zip(rows, samples) do
+      assert Decimal.equal?(got, expected)
+    end
   end
 end

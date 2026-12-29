@@ -6,7 +6,7 @@ defmodule Sqlitex.Server.StatementCache do
   statement when that limit would be exceeded.
   """
 
-  defstruct db: false, limit: 1, cached_stmts: %{}, access: %{}, counter: 0
+  defstruct db: false, limit: 1, cached_stmts: %{}, access: %{}, counter: 0, last_sql: nil
 
   @doc """
   Creates a new prepared statement cache.
@@ -25,11 +25,16 @@ defmodule Sqlitex.Server.StatementCache do
 
   Will return `{:error, reason}` if SQLite is unable to prepare the statement.
   """
-  def prepare(%__MODULE__{cached_stmts: cached_stmts} = cache, sql, opts \\ [])
+  def prepare(
+        %__MODULE__{cached_stmts: cached_stmts, last_sql: last_sql} = cache,
+        sql,
+        opts \\ []
+      )
       when is_binary(sql) and byte_size(sql) > 0 do
-    case Map.fetch(cached_stmts, sql) do
-      {:ok, stmt} -> {touch(cache, sql), stmt}
-      :error -> prepare_new_statement(cache, sql, opts)
+    case cached_stmts do
+      %{^sql => stmt} when sql == last_sql -> {cache, stmt}
+      %{^sql => stmt} -> {touch(cache, sql), stmt}
+      _ -> prepare_new_statement(cache, sql, opts)
     end
   end
 
@@ -67,13 +72,14 @@ defmodule Sqlitex.Server.StatementCache do
       cache
       | cached_stmts: Map.put(cached_stmts, sql, prepared),
         access: Map.put(access, sql, next),
-        counter: next
+        counter: next,
+        last_sql: sql
     }
   end
 
   defp touch(%__MODULE__{access: access, counter: counter} = cache, sql) do
     next = counter + 1
-    %{cache | access: Map.put(access, sql, next), counter: next}
+    %{cache | access: Map.put(access, sql, next), counter: next, last_sql: sql}
   end
 
   defp find_lru_key(iter, min_key, min_seq) do

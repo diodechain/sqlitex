@@ -60,4 +60,53 @@ defmodule Sqlitex.Server.StatementCacheTest do
     assert {:error, {:sqlite_error, ~c'near "bogus": syntax error'}} =
              S.prepare(cache, "bogus", db_timeout: 5_000)
   end
+
+  test "MRU repeat hit skips cache mutation and preserves exact LRU eviction order" do
+    {:ok, db} = Sqlitex.open(":memory:")
+    on_exit(fn -> Sqlitex.close(db) end)
+
+    cache = S.new(db, 3)
+    {cache, _} = S.prepare(cache, "SELECT 1")
+    {cache, _} = S.prepare(cache, "SELECT 2")
+    counter_before = cache.counter
+    assert cache.last_sql == "SELECT 2"
+
+    # Repeating the MRU statement must leave counter and cache struct unchanged
+    {cache_hit, _} = S.prepare(cache, "SELECT 2")
+    assert cache_hit.counter == counter_before
+    assert cache_hit == cache
+
+    # Cache is still below limit, yet touching SELECT 1 must update LRU order
+    {cache, _} = S.prepare(cache, "SELECT 1")
+    assert cache.counter == counter_before + 1
+    assert cache.last_sql == "SELECT 1"
+
+    {cache, _} = S.prepare(cache, "SELECT 3")
+    # Adding a 4th statement must evict SELECT 2 (LRU), not SELECT 1
+    {cache, _} = S.prepare(cache, "SELECT 4")
+    assert map_size(cache.cached_stmts) == 3
+    refute Map.has_key?(cache.cached_stmts, "SELECT 2")
+    assert Map.has_key?(cache.cached_stmts, "SELECT 1")
+    assert Map.has_key?(cache.cached_stmts, "SELECT 3")
+    assert Map.has_key?(cache.cached_stmts, "SELECT 4")
+  end
+
+  test "limit 1 MRU repeat hit and eviction" do
+    {:ok, db} = Sqlitex.open(":memory:")
+    on_exit(fn -> Sqlitex.close(db) end)
+
+    cache = S.new(db, 1)
+    {cache, stmt1} = S.prepare(cache, "SELECT 10")
+    {cache_hit, stmt1_hit} = S.prepare(cache, "SELECT 10")
+    assert stmt1_hit == stmt1
+    assert cache_hit == cache
+    assert cache_hit.counter == 1
+
+    {cache, _stmt2} = S.prepare(cache, "SELECT 20")
+    assert map_size(cache.cached_stmts) == 1
+    assert map_size(cache.access) == 1
+    assert cache.last_sql == "SELECT 20"
+    assert Map.has_key?(cache.cached_stmts, "SELECT 20")
+    refute Map.has_key?(cache.cached_stmts, "SELECT 10")
+  end
 end

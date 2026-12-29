@@ -121,17 +121,29 @@ defmodule Sqlitex.Server do
     {:reply, result, {db, stmt_cache, config}}
   end
 
-  def handle_call({:query, sql, opts}, _from, {db, stmt_cache, config}) do
+  def handle_call({:query, sql, opts}, _from, {db, stmt_cache, config} = state) do
     case query_impl(sql, stmt_cache, merge_opts(config, opts)) do
-      {:ok, result, new_cache} -> {:reply, {:ok, result}, {db, new_cache, config}}
-      err -> {:reply, err, {db, stmt_cache, config}}
+      {:ok, result, new_cache} when new_cache.counter == stmt_cache.counter ->
+        {:reply, {:ok, result}, state}
+
+      {:ok, result, new_cache} ->
+        {:reply, {:ok, result}, {db, new_cache, config}}
+
+      err ->
+        {:reply, err, state}
     end
   end
 
-  def handle_call({:query_rows, sql, opts}, _from, {db, stmt_cache, config}) do
+  def handle_call({:query_rows, sql, opts}, _from, {db, stmt_cache, config} = state) do
     case query_rows_impl(sql, stmt_cache, merge_opts(config, opts)) do
-      {:ok, result, new_cache} -> {:reply, {:ok, result}, {db, new_cache, config}}
-      err -> {:reply, err, {db, stmt_cache, config}}
+      {:ok, result, new_cache} when new_cache.counter == stmt_cache.counter ->
+        {:reply, {:ok, result}, state}
+
+      {:ok, result, new_cache} ->
+        {:reply, {:ok, result}, {db, new_cache, config}}
+
+      err ->
+        {:reply, err, state}
     end
   end
 
@@ -139,10 +151,16 @@ defmodule Sqlitex.Server do
     handle_call({:prepare, sql, []}, from, state)
   end
 
-  def handle_call({:prepare, sql, opts}, _from, {db, stmt_cache, config}) do
+  def handle_call({:prepare, sql, opts}, _from, {db, stmt_cache, config} = state) do
     case prepare_impl(sql, stmt_cache, merge_opts(config, opts)) do
-      {:ok, result, new_cache} -> {:reply, {:ok, result}, {db, new_cache, config}}
-      err -> {:reply, err, {db, stmt_cache, config}}
+      {:ok, result, new_cache} when new_cache.counter == stmt_cache.counter ->
+        {:reply, {:ok, result}, state}
+
+      {:ok, result, new_cache} ->
+        {:reply, {:ok, result}, {db, new_cache, config}}
+
+      err ->
+        {:reply, err, state}
     end
   end
 
@@ -321,7 +339,16 @@ defmodule Sqlitex.Server do
 
   ## Helpers
   defp merge_opts(config, []), do: config
-  defp merge_opts(config, opts), do: Keyword.merge(config, opts)
+  defp merge_opts(config, [opt]), do: [opt | config]
+  defp merge_opts(config, [opt1, opt2]), do: [opt1, opt2 | config]
+  defp merge_opts(config, opts), do: opts ++ config
+
+  defp bind_opt(opts) do
+    case :lists.keyfind(:bind, 1, opts) do
+      {:bind, val} -> val
+      false -> []
+    end
+  end
 
   defp call(nil, _command, _opts) do
     throw(:no_such_process)
@@ -347,8 +374,12 @@ defmodule Sqlitex.Server do
           end
 
         _other ->
-          {:reply, result, state} = handle_call(command, nil, state)
-          Process.put(key, state)
+          {:reply, result, new_state} = handle_call(command, nil, state)
+
+          if elem(new_state, 1).counter != elem(state, 1).counter do
+            Process.put(key, new_state)
+          end
+
           result
       end
     else
@@ -388,7 +419,7 @@ defmodule Sqlitex.Server do
   defp async_query_impl({db, stmt_cache, config} = state, sql, opts) do
     case Cache.prepare(stmt_cache, sql, opts) do
       {%Cache{} = new_cache, stmt} ->
-        case Statement.bind_values(stmt, Keyword.get(opts, :bind, []), opts) do
+        case Statement.bind_values(stmt, bind_opt(opts), opts) do
           {:ok, stmt} ->
             case Statement.exec(stmt, opts) do
               :ok ->
@@ -422,10 +453,8 @@ defmodule Sqlitex.Server do
     :persistent_term.get(:sqlitex_warn_threshold, 200_000)
   end
 
-  defp warn_slow(sql, fun) do
-    t0 = System.monotonic_time(:microsecond)
-    ret = fun.()
-    time = System.monotonic_time(:microsecond) - t0
+  defp finish_query(sql, t0, ret) do
+    time = :erlang.monotonic_time(:microsecond) - t0
 
     if time > warn_threshold() do
       Logger.warning("SLOW Sql: #{sql} took #{div(time, 10_000) / 100}s")
@@ -441,19 +470,24 @@ defmodule Sqlitex.Server do
   end
 
   defp query_impl(sql, stmt_cache, opts) do
-    warn_slow(sql, fn ->
+    t0 = :erlang.monotonic_time(:microsecond)
+
+    ret =
       with {%Cache{} = new_cache, stmt} <- Cache.prepare(stmt_cache, sql, opts),
-           {:ok, stmt} <- Statement.bind_values(stmt, Keyword.get(opts, :bind, []), opts),
+           {:ok, stmt} <- Statement.bind_values(stmt, bind_opt(opts), opts),
            {:ok, rows} <- Statement.fetch_all(stmt, opts),
            do: {:ok, rows, new_cache}
-    end)
+
+    finish_query(sql, t0, ret)
   end
 
   defp query_rows_impl(sql, stmt_cache, opts) do
-    warn_slow(sql, fn ->
+    t0 = :erlang.monotonic_time(:microsecond)
+
+    ret =
       with {%Cache{} = new_cache, stmt} <- Cache.prepare(stmt_cache, sql, opts),
-           {:ok, stmt} <- Statement.bind_values(stmt, Keyword.get(opts, :bind, []), opts),
-           {:ok, rows} <- Statement.fetch_all(stmt, Keyword.put(opts, :into, :raw_list)),
+           {:ok, stmt} <- Statement.bind_values(stmt, bind_opt(opts), opts),
+           {:ok, rows} <- Statement.fetch_all(stmt, [{:into, :raw_list} | opts]),
            {:ok, changes} <- Sqlitex.changes(stmt.database),
            do:
              {:ok,
@@ -463,7 +497,8 @@ defmodule Sqlitex.Server do
                 types: stmt.column_types,
                 changes: changes
               }, new_cache}
-    end)
+
+    finish_query(sql, t0, ret)
   end
 
   defp prepare_impl(sql, stmt_cache, opts) do

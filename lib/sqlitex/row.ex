@@ -11,6 +11,8 @@ defmodule Sqlitex.Row do
     from_compiled(compile_types(types), columns, rows, into)
   end
 
+  @compile {:inline, undef: 1}
+
   def from_compiled(_compiled_types, _columns, [], _into), do: []
 
   def from_compiled(_compiled_types, _columns, rows, :raw_list) do
@@ -18,44 +20,100 @@ defmodule Sqlitex.Row do
   end
 
   def from_compiled(compiled_types, columns, rows, into) do
-    rev_cols = :lists.reverse(columns)
+    from_spec(compile_spec(compiled_types, columns), rows, into)
+  end
 
+  def compile_spec(compiled_types, columns) do
     if all_passthrough?(compiled_types) do
-      case into do
-        [] ->
-          for row <- rows, do: build_kw_passthrough(rev_cols, row, tuple_size(row) - 1, [])
-
-        %{} when map_size(into) == 0 ->
-          for row <- rows,
-              do: :maps.from_list(build_kw_passthrough(rev_cols, row, tuple_size(row) - 1, []))
-
-        _ ->
-          for row <- rows,
-              do: Enum.into(build_kw_passthrough(rev_cols, row, tuple_size(row) - 1, []), into)
+      case columns do
+        [c1] -> {:passthrough_1, c1}
+        [c1, c2] -> {:passthrough_2, c1, c2}
+        [c1, c2, c3] -> {:passthrough_3, c1, c2, c3}
+        _ -> {:passthrough, :lists.reverse(columns)}
       end
     else
-      rev_types = :lists.reverse(compiled_types)
-
-      case into do
-        [] ->
-          for row <- rows,
-              do: build_kw_typed(rev_cols, rev_types, row, tuple_size(row) - 1, [])
-
-        %{} when map_size(into) == 0 ->
-          for row <- rows,
-              do:
-                :maps.from_list(build_kw_typed(rev_cols, rev_types, row, tuple_size(row) - 1, []))
-
-        _ ->
-          for row <- rows,
-              do:
-                Enum.into(
-                  build_kw_typed(rev_cols, rev_types, row, tuple_size(row) - 1, []),
-                  into
-                )
-      end
+      {:typed, :lists.reverse(columns), :lists.reverse(compiled_types)}
     end
   end
+
+  def from_spec(_spec, [], _into), do: []
+
+  def from_spec(_spec, rows, :raw_list) do
+    for row <- rows, do: Tuple.to_list(row)
+  end
+
+  def from_spec({:passthrough_1, c1}, rows, []) do
+    for {v1} <- rows, do: [{c1, undef(v1)}]
+  end
+
+  def from_spec({:passthrough_1, c1}, rows, %{} = into) when map_size(into) == 0 do
+    for {v1} <- rows, do: %{c1 => undef(v1)}
+  end
+
+  def from_spec({:passthrough_1, c1}, rows, into) do
+    for {v1} <- rows, do: Enum.into([{c1, undef(v1)}], into)
+  end
+
+  def from_spec({:passthrough_2, c1, c2}, rows, []) do
+    for {v1, v2} <- rows, do: [{c1, undef(v1)}, {c2, undef(v2)}]
+  end
+
+  def from_spec({:passthrough_2, c1, c2}, rows, %{} = into) when map_size(into) == 0 do
+    for {v1, v2} <- rows, do: %{c1 => undef(v1), c2 => undef(v2)}
+  end
+
+  def from_spec({:passthrough_2, c1, c2}, rows, into) do
+    for {v1, v2} <- rows, do: Enum.into([{c1, undef(v1)}, {c2, undef(v2)}], into)
+  end
+
+  def from_spec({:passthrough_3, c1, c2, c3}, rows, []) do
+    for {v1, v2, v3} <- rows, do: [{c1, undef(v1)}, {c2, undef(v2)}, {c3, undef(v3)}]
+  end
+
+  def from_spec({:passthrough_3, c1, c2, c3}, rows, %{} = into) when map_size(into) == 0 do
+    for {v1, v2, v3} <- rows, do: %{c1 => undef(v1), c2 => undef(v2), c3 => undef(v3)}
+  end
+
+  def from_spec({:passthrough_3, c1, c2, c3}, rows, into) do
+    for {v1, v2, v3} <- rows,
+        do: Enum.into([{c1, undef(v1)}, {c2, undef(v2)}, {c3, undef(v3)}], into)
+  end
+
+  def from_spec({:passthrough, rev_cols}, rows, []) do
+    for row <- rows, do: build_kw_passthrough(rev_cols, row, tuple_size(row) - 1, [])
+  end
+
+  def from_spec({:passthrough, rev_cols}, rows, %{} = into) when map_size(into) == 0 do
+    for row <- rows,
+        do: :maps.from_list(build_kw_passthrough(rev_cols, row, tuple_size(row) - 1, []))
+  end
+
+  def from_spec({:passthrough, rev_cols}, rows, into) do
+    for row <- rows,
+        do: Enum.into(build_kw_passthrough(rev_cols, row, tuple_size(row) - 1, []), into)
+  end
+
+  def from_spec({:typed, rev_cols, rev_types}, rows, []) do
+    for row <- rows,
+        do: build_kw_typed(rev_cols, rev_types, row, tuple_size(row) - 1, [])
+  end
+
+  def from_spec({:typed, rev_cols, rev_types}, rows, %{} = into) when map_size(into) == 0 do
+    for row <- rows,
+        do: :maps.from_list(build_kw_typed(rev_cols, rev_types, row, tuple_size(row) - 1, []))
+  end
+
+  def from_spec({:typed, rev_cols, rev_types}, rows, into) do
+    for row <- rows,
+        do:
+          Enum.into(
+            build_kw_typed(rev_cols, rev_types, row, tuple_size(row) - 1, []),
+            into
+          )
+  end
+
+  defp undef(:undefined), do: nil
+  defp undef(val), do: val
 
   def compile_types(types) do
     Enum.map(types, &compile_type/1)

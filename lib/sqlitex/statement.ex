@@ -74,6 +74,7 @@ defmodule Sqlitex.Statement do
             column_names: [],
             column_types: [],
             compiled_types: [],
+            row_spec: nil,
             last_used: 0
 
   alias Sqlitex.Config
@@ -188,9 +189,26 @@ defmodule Sqlitex.Statement do
       {:error, _} = other ->
         other
 
+      [] ->
+        {:ok, []}
+
       raw_data ->
-        into = Keyword.get(opts, :into, [])
-        {:ok, Row.from_compiled(statement.compiled_types, statement.column_names, raw_data, into)}
+        into =
+          case :lists.keyfind(:into, 1, opts) do
+            {:into, val} -> val
+            false -> []
+          end
+
+        rows =
+          case statement.row_spec do
+            nil ->
+              Row.from_compiled(statement.compiled_types, statement.column_names, raw_data, into)
+
+            spec ->
+              Row.from_spec(spec, raw_data, into)
+          end
+
+        {:ok, rows}
     end
   end
 
@@ -292,22 +310,32 @@ defmodule Sqlitex.Statement do
       |> :esqlite3.column_types(timeout)
       |> Tuple.to_list()
 
+    compiled = Row.compile_types(types)
+    spec = Row.compile_spec(compiled, statement.column_names)
+
     {:ok,
-     %Sqlitex.Statement{statement | column_types: types, compiled_types: Row.compile_types(types)}}
+     %Sqlitex.Statement{
+       statement
+       | column_types: types,
+         compiled_types: compiled,
+         row_spec: spec
+     }}
   end
 
-  defp translate_bindings(params) do
-    Enum.map(params, fn
-      nil -> :undefined
-      true -> 1
-      false -> 0
-      date = {_yr, _mo, _da} -> date_to_string(date)
-      time = {_hr, _mi, _se, _usecs} -> time_to_string(time)
-      datetime = {{_yr, _mo, _da}, {_hr, _mi, _se, _usecs}} -> datetime_to_string(datetime)
-      %Decimal{} = decimal -> Decimal.to_float(decimal)
-      other -> other
-    end)
-  end
+  defp translate_bindings([]), do: []
+  defp translate_bindings([h | t]), do: [translate_binding(h) | translate_bindings(t)]
+
+  defp translate_binding(nil), do: :undefined
+  defp translate_binding(true), do: 1
+  defp translate_binding(false), do: 0
+  defp translate_binding({_yr, _mo, _da} = date), do: date_to_string(date)
+  defp translate_binding({_hr, _mi, _se, _usecs} = time), do: time_to_string(time)
+
+  defp translate_binding({{_yr, _mo, _da}, {_hr, _mi, _se, _usecs}} = datetime),
+    do: datetime_to_string(datetime)
+
+  defp translate_binding(%Decimal{} = decimal), do: Decimal.to_float(decimal)
+  defp translate_binding(other), do: other
 
   defp date_to_string({yr, mo, da}) do
     Enum.join([zero_pad(yr, 4), "-", zero_pad(mo, 2), "-", zero_pad(da, 2)])
@@ -346,15 +374,18 @@ defmodule Sqlitex.Statement do
 
       case parse_return_contents(returning_clause) do
         {_table, cols, _command, _ref} = info ->
+          names = Enum.map(cols, &String.to_atom/1)
           types = Enum.map(cols, fn _ -> nil end)
+          compiled = Row.compile_types(types)
 
           {:ok,
            %{
              statement
              | returning: info,
-               column_names: Enum.map(cols, &String.to_atom/1),
+               column_names: names,
                column_types: types,
-               compiled_types: Row.compile_types(types)
+               compiled_types: compiled,
+               row_spec: Row.compile_spec(compiled, names)
            }}
 
         err ->

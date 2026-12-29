@@ -296,4 +296,82 @@ defmodule Sqlitex.ServerTest do
     assert {:ok, %{columns: [:id]}} = GenServer.call(server, {:prepare, "SELECT id FROM opts_t"})
     assert {:ok, [[id: 1], [id: 2]]} = Server.query(server, "SELECT id FROM opts_t ORDER BY id")
   end
+
+  test "Config lazy lookup respects caller opts, explicit nil, :timeout fallback, and app env" do
+    alias Sqlitex.Config
+
+    prev_call = Application.get_env(:sqlitex, :call_timeout)
+    prev_db = Application.get_env(:sqlitex, :db_timeout)
+    prev_chunk = Application.get_env(:sqlitex, :db_chunk_size)
+
+    on_exit(fn ->
+      for {k, v} <- [call_timeout: prev_call, db_timeout: prev_db, db_chunk_size: prev_chunk] do
+        if is_nil(v),
+          do: Application.delete_env(:sqlitex, k),
+          else: Application.put_env(:sqlitex, k, v)
+      end
+    end)
+
+    Application.put_env(:sqlitex, :call_timeout, 111)
+    Application.put_env(:sqlitex, :db_timeout, 222)
+    Application.put_env(:sqlitex, :db_chunk_size, 333)
+
+    assert Config.call_timeout([]) == 111
+    assert Config.call_timeout(call_timeout: 10, timeout: 20) == 10
+    assert Config.call_timeout(timeout: 20) == 20
+    assert Config.call_timeout(call_timeout: nil, timeout: 20) == nil
+    assert Config.call_timeout(timeout: nil) == nil
+
+    assert Config.db_timeout([]) == 222
+    assert Config.db_timeout(db_timeout: 50, db_timeout: 999) == 50
+    assert Config.db_timeout(db_timeout: nil) == nil
+
+    assert Config.db_chunk_size([]) == 333
+    assert Config.db_chunk_size(db_chunk_size: 40, db_chunk_size: 999) == 40
+    assert Config.db_chunk_size(db_chunk_size: nil) == nil
+  end
+
+  test "per-call db_timeout overrides server default and repeated queries in transaction preserve cache" do
+    alias Sqlitex.Server
+
+    {:ok, server} = Server.start_link(~c":memory:", db_timeout: 1)
+    on_exit(fn -> if Process.alive?(server), do: Server.stop(server) end)
+
+    # Caller opts prepended ahead of server config must win in :lists.keyfind/3
+    assert :ok =
+             Server.exec(server, "CREATE TABLE tx_cache (id INTEGER PRIMARY KEY)",
+               db_timeout: 5_000
+             )
+
+    assert {:ok, :ok} =
+             Server.with_transaction(
+               server,
+               fn conn ->
+                 for id <- 1..5 do
+                   assert {:ok, []} =
+                            Server.query(conn, "INSERT INTO tx_cache VALUES (?1)",
+                              bind: [id],
+                              db_timeout: 5_000
+                            )
+                 end
+
+                 :ok
+               end,
+               db_timeout: 5_000
+             )
+
+    {_db, cache, _config} = :sys.get_state(server)
+    assert cache.last_sql == "INSERT INTO tx_cache VALUES (?1)"
+    assert cache.counter == 1
+
+    assert {:ok, [[cnt: 5]]} =
+             Server.query(server, "SELECT COUNT(*) AS cnt FROM tx_cache", db_timeout: 5_000)
+
+    # Also ensure query_rows prepends {:into, :raw_list} ahead of caller :into opt
+    assert {:ok, %{rows: [[5]], columns: [:cnt]}} =
+             Server.query_rows(server, "SELECT COUNT(*) AS cnt FROM tx_cache",
+               into: %{},
+               db_timeout: 5_000
+             )
+  end
 end
